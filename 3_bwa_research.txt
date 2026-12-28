@@ -1,0 +1,433 @@
+PROJECT SUMMARY Research-Aware Parallel Technical Blog Generator
+================================================
+
+1. PROJECT OVERVIEW
+
+This project is an AI-powered technical blog generation pipeline built
+with LangGraph, LangChain, Groq, Pydantic, and Tavily Search.
+
+The user supplies a topic. The system first decides whether current web
+research is necessary. If research is needed, it searches the web with
+Tavily, normalizes and deduplicates the results, and turns them into
+structured evidence. An orchestrator then creates a detailed blog
+outline. LangGraph fans the outline tasks out to parallel workers, each
+of which writes one Markdown section. A reducer is intended to order the
+sections, combine them into a complete blog, and save the result as a
+.md file.
+
+Main objective: Generate structured, technically useful, evidence-aware
+blog posts while separating planning, research, writing, and final
+assembly into independent graph nodes.
+
+2. TECHNOLOGY STACK
+
+-   Python: application language.
+-   LangGraph: workflow orchestration, conditional routing, fan-out, and
+    state updates.
+-   LangChain: message abstractions and model integration.
+-   ChatGroq: language model interface; configured with
+    openai/gpt-oss-120b.
+-   Pydantic: validated structured output schemas for plans, tasks,
+    routing decisions, and research evidence.
+-   Tavily Search: web research tool.
+-   langchain-community: provides the TavilySearchResults integration.
+-   pathlib: writes the final Markdown file.
+-   operator.add: reducer used to accumulate worker section outputs in
+    shared state.
+-   typing: TypedDict, List, Optional, Literal, and Annotated for
+    state/schema typing.
+
+3. HIGH-LEVEL ARCHITECTURE
+
+User Topic | v Router Node | +—- closed_book ———————-+ | | +—-
+hybrid/open_book | | | v | Research Node | (Tavily Search) | | |
++————-+—————+ | v Orchestrator (creates Plan) | v Fan-out Send one task
+per worker | +————-+————-+ | | | v v v Worker 1 Worker 2 Worker N
+(section) (section) (section) | | | +————-+————-+ | v Reducer (sort,
+merge, save Markdown) | v Final Blog
+
+4. DATA SCHEMAS
+
+4.1 Task A Task describes one blog section: - id: numeric section
+identifier used to restore section order. - title: section
+heading/title. - goal: one-sentence learning or outcome objective. -
+bullets: 3-6 concrete, non-overlapping points to cover. - target_words:
+desired section length, documented as 120-550 words. - tags: optional
+labels. - required_research: whether the section needs research. -
+required_citations: whether external claims need citations. -
+required_code: whether the section must include a code example.
+
+4.2 Plan The Plan describes the entire blog: - blog_title - audience -
+tone - blog_kind: explain, tutorial, news_roundup, comparison, or
+system_design. - constraints: optional writing constraints. - tasks:
+list of Task objects.
+
+4.3 EvidenceItem An EvidenceItem stores a research source: - title -
+url - published_at (optional; should only be retained if explicitly
+supplied) - snippet (optional short summary) - source (optional
+publisher/source name)
+
+4.4 RouterDecision The RouterDecision controls whether research is
+performed: - needs_research: boolean. - mode: closed_book, hybrid, or
+open_book. - queries: search queries generated when research is
+required.
+
+4.5 EvidencePack A structured collection of EvidenceItem objects
+produced by the research synthesis step.
+
+4.6 Graph State The shared State contains: - topic: original user
+request. - mode and needs_research: routing decision. - queries: Tavily
+search queries. - evidence: normalized, structured sources. - plan:
+generated Plan. - sections: accumulated (task_id, section_markdown)
+pairs. - final: complete Markdown blog.
+
+5. PROCESS FLOW: NODE-BY-NODE
+
+STEP 1 - USER INPUT The run(topic) function starts the graph by passing
+the requested topic and initializing the other state fields. Example:
+run(“Write a blog on Evolution”)
+
+The graph receives empty evidence and sections, and no plan yet.
+
+STEP 2 - ROUTER NODE Function: router_node(state)
+
+Purpose: Determine whether the topic needs web research before an
+outline is created.
+
+The router uses ChatGroq with structured output mapped to
+RouterDecision. It receives the topic and routing instructions, then
+returns: - needs_research - mode - queries
+
+Three modes: A. closed_book Used for evergreen concepts and fundamentals
+whose correctness does not depend on recent information. Research is
+skipped.
+
+B. hybrid Used for mostly evergreen topics that benefit from current
+tools, releases, or examples. Research is performed, but the blog can
+still include foundational explanations.
+
+C. open_book Used for volatile topics such as latest developments,
+weekly roundups, rankings, prices, and policy/regulation. Research is
+required and claims must be evidence-grounded.
+
+STEP 3 - CONDITIONAL ROUTING Function: route_next(state)
+
+If needs_research is true, the graph routes to the research node.
+Otherwise, it skips research and routes directly to the orchestrator.
+
+This avoids unnecessary web searches for stable topics.
+
+STEP 4 - TAVILY SEARCH Function: _tavily_search(query, max_results=5)
+
+Purpose: Run one Tavily search query and normalize its results into a
+predictable structure.
+
+For each result, the function extracts: - title - url - snippet (from
+content or snippet) - published_at (if provided) - source (if provided)
+
+The normalized records make downstream processing independent of minor
+differences in raw search-result fields.
+
+STEP 5 - RESEARCH NODE Function: research_node(state)
+
+Purpose: Collect and synthesize web evidence.
+
+Process: 1. Read the search queries from graph state. 2. Run Tavily for
+each query, with max_results configured as 6. 3. Combine all raw
+results. 4. If no results are found, return an empty evidence list. 5.
+Use a structured-output LLM call to convert raw results into
+EvidencePack. 6. Keep only sources with non-empty URLs. 7. Deduplicate
+evidence by URL. 8. Return the deduplicated EvidenceItem list.
+
+Research quality rules: - Prefer authoritative and relevant sources,
+such as official documentation and reputable technical publications. -
+Do not invent publication dates. - Keep snippets concise. - Deduplicate
+sources by URL. - Treat evidence as support for fresh or time-sensitive
+claims, not as a reason to cite every evergreen explanation.
+
+STEP 6 - ORCHESTRATOR / BLOG PLANNER Function: orchestrator_node(state)
+
+Purpose: Create the complete blog outline before any section is written.
+
+The planner uses ChatGroq structured output with the Plan schema. It
+receives: - topic - routing mode - available evidence (up to 16 evidence
+records)
+
+The planning prompt requests 5-9 sections. Each section must have: - a
+one-sentence goal, - 3-6 specific and non-overlapping bullets, - a
+target word count between 120 and 550.
+
+It also asks the planner to include useful engineering content, such
+as: - minimal working code examples, - edge cases and failure modes, -
+performance and cost considerations, - security and privacy
+considerations where relevant, - debugging and observability guidance.
+
+Grounding behavior: - closed_book: use evergreen knowledge without
+relying on web evidence. - hybrid: use evidence for fresh examples and
+mark relevant tasks as requiring research and citations. - open_book:
+use the news_roundup blog kind, focus on events and implications, avoid
+unrelated tutorials, and be transparent when sources are insufficient.
+
+The node returns the generated Plan in graph state.
+
+STEP 7 - FAN-OUT Function: fanout(state)
+
+Purpose: Create one independent worker invocation for every Task in the
+Plan.
+
+For each task, LangGraph Send passes a payload containing: - task
+data, - topic, - mode, - complete plan, - evidence list.
+
+This is the parallelization stage. Each worker is responsible for one
+section, allowing different sections to be generated independently.
+
+STEP 8 - WORKER NODE Function: worker_node(payload)
+
+Purpose: Write one section of the blog in Markdown.
+
+Process: 1. Reconstruct Task and Plan Pydantic objects from the payload.
+2. Reconstruct EvidenceItem objects. 3. Read the topic and research
+mode. 4. Format the task bullets. 5. Format available evidence titles,
+URLs, and dates. 6. Send a system prompt and a detailed task prompt to
+ChatGroq. 7. Extract the model response as Markdown.
+
+Worker writing rules: - Cover every supplied bullet in order. - Stay
+near the requested word count (within approximately 15%). - Start with a
+level-two Markdown heading. - Do not generate the overall blog H1
+title. - Keep paragraphs concise and technical. - Include a code snippet
+when required_code is true. - In open_book mode, only make specific
+event/company/model/policy claims supported by supplied evidence URLs. -
+Add Markdown source links for claims that require citations. - If a
+claim cannot be supported by the provided sources, say so rather than
+inventing it. - For news_roundup plans, focus on events and implications
+rather than turning the section into an unrelated how-to tutorial.
+
+Expected worker output: {“sections”: [(task.id, section_markdown)]}
+
+The task ID is important because parallel workers may finish in a
+different order from the original outline.
+
+STEP 9 - REDUCER / FINAL ASSEMBLY Function: reducer_node(state)
+
+Purpose: Combine all worker outputs into one complete blog.
+
+Process: 1. Read the Plan from state. 2. Sort section tuples by task ID.
+3. Extract the Markdown text from each tuple. 4. Join sections with
+blank lines. 5. Add the blog title as a level-one Markdown heading. 6.
+Save the complete text to a .md file using pathlib. 7. Return the
+Markdown in the final state field.
+
+Expected final structure: # Blog Title
+
+    ## Section 1
+    ...
+
+    ## Section 2
+    ...
+
+The output file is intended to be named from the blog title and saved in
+the current working directory.
+
+STEP 10 - GRAPH COMPILATION AND EXECUTION The StateGraph is created with
+nodes: - router - research - orchestrator - worker - reducer
+
+Edges define the execution sequence: START -> router router -> research
+OR orchestrator research -> orchestrator orchestrator -> worker fan-out
+worker -> reducer reducer -> END
+
+The graph is compiled using: app = g.compile()
+
+The run(topic) function calls: app.invoke(initial_state)
+
+It then returns the final graph state, from which the generated Markdown
+can be read using: output = run(“Write a blog on Evolution”)
+print(output[“final”])
+
+6. WHY THESE DESIGN CHOICES ARE USEFUL
+
+-   Structured output: Pydantic schemas make model responses easier to
+    validate and pass between graph stages.
+-   Router-first design: avoids web research when a topic is stable and
+    evergreen.
+-   Evidence synthesis: separates raw search results from the curated
+    sources used by the writer.
+-   Parallel workers: allows independent sections to be generated
+    concurrently.
+-   Task IDs: preserve the intended section order despite parallel
+    execution.
+-   Reducer: centralizes assembly and file writing.
+-   Explicit state: makes the workflow easier to inspect, debug, test,
+    and extend.
+-   Separate prompts: each node has a focused responsibility and a clear
+    output contract.
+
+7. IMPORTANT IMPLEMENTATION ISSUES TO CHECK
+
+The uploaded source file contains a few issues that should be corrected
+before expecting a complete blog file.
+
+ISSUE 1 - Worker returns an empty dictionary The current worker ends
+with: return {}
+
+This means no section is added to State.sections. The reducer therefore
+has no generated sections to combine.
+
+Correction: return {“sections”: [(task.id, section_md)]}
+
+ISSUE 2 - Research message has a newline typo The current code uses:
+f”Raw results:/n{raw_results}”
+
+The intended newline escape is: f”Raw results:”
+
+ISSUE 3 - Output filename may contain unsafe characters The current code
+uses the blog title directly: filename = f”{plan.blog_title}.md”
+
+Titles may contain characters that are invalid in Windows filenames,
+such as < > : ” /  | ? *.
+
+Recommended improvement: Create a sanitized filename by replacing
+invalid characters and trimming whitespace. For example: import re
+safe_title = re.sub(r’[<>:“/\|?*]+‘, “”, plan.blog_title).strip(” .”)
+filename = f”{safe_title or ’generated_blog’}.md”
+
+ISSUE 4 - Tavily credentials TavilySearchResults requires a valid Tavily
+API key, normally supplied through the environment variable
+TAVILY_API_KEY. The Groq integration also requires GROQ_API_KEY.
+
+Keep secrets in a .env file and do not hard-code or commit API keys:
+GROQ_API_KEY=your_groq_key TAVILY_API_KEY=your_tavily_key
+
+Load environment variables before initializing tools/models if using
+python-dotenv: from dotenv import load_dotenv load_dotenv()
+
+ISSUE 5 - Evidence dates and citations The code asks the research model
+to preserve dates only when they are explicitly present. Verify that the
+raw Tavily payload actually includes a date before treating a date as
+reliable. The writer should cite only URLs included in the evidence
+payload.
+
+ISSUE 6 - Task flags must match their schema names The Task schema uses:
+required_research required_citations required_code
+
+The worker prompt should access those exact attributes. Do not use
+inconsistent names such as requires_research or requires_code.
+
+ISSUE 7 - Validate the reducer input The reducer expects sections to be
+a list of (task_id, markdown) tuples. Ensure every worker returns this
+exact structure. If sections are empty, fail clearly or report that no
+sections were generated instead of silently saving an empty blog.
+
+ISSUE 8 - Plan and evidence assumptions The graph assumes the
+orchestrator always returns a valid Plan with tasks and that the router
+returns a supported mode. Consider adding validation and clear error
+handling for empty task lists, model failures, Tavily errors, and
+malformed model output.
+
+8. RECOMMENDED DEVELOPMENT AND TESTING STEPS
+
+1.  Install dependencies in the active Jupyter kernel: %pip install -U
+    langgraph langchain langchain-core langchain-groq %pip install -U
+    langchain-community tavily-python pydantic python-dotenv
+
+2.  Configure GROQ_API_KEY and TAVILY_API_KEY in a local .env file.
+
+3.  Restart the Jupyter kernel after installation or environment
+    changes.
+
+4.  Run imports and verify that ChatGroq and TavilySearchResults can be
+    imported.
+
+5.  Test the router independently with: router_node({“topic”: “Python
+    list and tuple fundamentals”})
+
+6.  Test Tavily search independently with a current, specific query:
+    _tavily_search(“official LangGraph documentation”, max_results=3)
+
+7.  Test research_node with a state containing a few search queries.
+
+8.  Test orchestrator_node with a topic, mode, and sample evidence.
+
+9.  Test worker_node with one manually constructed Task and Plan
+    payload. Confirm that it returns a non-empty sections list
+    containing a task ID and Markdown string.
+
+10. Test reducer_node with several section tuples in deliberately
+    shuffled order. Confirm that the output is sorted by task ID and
+    saved to disk.
+
+11. Compile the graph only after individual nodes work.
+
+12. Run an evergreen topic to test closed_book routing.
+
+13. Run a topic requiring current examples to test hybrid routing.
+
+14. Run a latest-news topic to test open_book routing and
+    source-grounding behavior.
+
+15. Inspect output[“final”] and open the generated .md file. Check
+    heading order, citations, code correctness, completeness, and
+    whether unsupported claims were avoided.
+
+16. EXPECTED PROJECT OUTPUT
+
+    The main deliverable is a complete Markdown technical blog:
+
+-   one H1 title,
+-   5-9 planned sections,
+-   section headings and content generated by workers,
+-   code examples where requested,
+-   source links for evidence-dependent claims,
+-   sections assembled in plan order.
+
+The graph also returns the final Markdown string in: output[“final”]
+
+10. POSSIBLE FUTURE IMPROVEMENTS
+
+-   Add retries and exponential backoff for temporary model/search
+    failures.
+-   Add timeouts and rate-limit handling for external APIs.
+-   Limit or batch the number of research queries to control latency and
+    cost.
+-   Preserve richer source metadata and inspect source quality before
+    synthesis.
+-   Add a citation validator that checks every cited URL against the
+    evidence set.
+-   Add a Markdown linting and link-validation step before saving.
+-   Add unit tests for router, research, planner, worker, and reducer
+    nodes.
+-   Add LangGraph checkpointing for resumable runs and long workflows.
+-   Add streaming so users can see sections as workers complete.
+-   Add a report of sources used and sections that require citations.
+-   Add configurable model names, word limits, and research depth.
+-   Add a timestamp or unique run folder to avoid overwriting previous
+    blogs.
+
+11. QUICK EXECUTION REFERENCE
+
+Typical run: result = run(“Write a blog on Evolution”)
+
+Read generated Markdown: print(result[“final”])
+
+Inspect the plan: print(result[“plan”])
+
+Inspect research mode: print(result[“mode”])
+
+Inspect evidence: for item in result[“evidence”]: print(item.title,
+item.url)
+
+Inspect generated sections: for task_id, markdown in
+sorted(result[“sections”]): print(task_id, markdown)
+
+12. CONCLUSION
+
+This project demonstrates a modular, research-aware content-generation
+system using LangGraph. Its key workflow is routing -> research (when
+needed) -> planning -> parallel section writing -> ordered reduction ->
+Markdown file output.
+
+The design separates decisions and responsibilities into clear nodes,
+uses typed structures to move data between stages, and supports both
+evergreen and time-sensitive technical writing. The most important
+implementation requirement is that each worker must return its generated
+Markdown together with its task ID; otherwise, the reducer cannot
+assemble the finished blog.
