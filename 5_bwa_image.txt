@@ -1,0 +1,212 @@
+RESEARCH-AWARE PARALLEL TECHNICAL BLOG GENERATOR
+Summary, Architecture, Processing Steps, and Execution Notes
+
+1. PROJECT OVERVIEW
+This Python project builds technical blog posts using LangGraph. It accepts a topic, decides whether web research is needed, optionally gathers sources through Tavily, creates a structured outline, writes sections in parallel with a Groq language model, combines them, optionally generates technical images with Gemini, and saves the result as Markdown.
+
+The supplied runner calls:
+    run("Self attention in Transformer architecture")
+
+2. TECHNOLOGY STACK
+- Python: application language.
+- LangGraph: workflow orchestration, conditional routing, fan-out, and subgraph composition.
+- LangChain Core: chat messages.
+- ChatGroq: LLM for routing, planning, research synthesis, section writing, and image planning.
+- Pydantic: typed schemas and structured model outputs.
+- Tavily Search: web research.
+- Google Gen AI SDK (google-genai): Gemini image generation.
+- pathlib: Markdown and image file output.
+- operator.add: combines section outputs from parallel workers.
+
+Environment variables expected:
+- GROQ_API_KEY
+- TAVILY_API_KEY (needed when research is used)
+- GOOGLE_API_KEY (needed when Gemini image generation is used)
+
+3. ARCHITECTURE OVERVIEW
+
+    Topic
+      |
+      v
+    Router (Groq + RouterDecision)
+      |-------------------------------|
+      | no research                   | research required
+      v                               v
+    Orchestrator                  Research (Tavily)
+      ^                               |
+      |                         Evidence synthesis
+      |_______________________________|
+                      |
+                      v
+                Orchestrator
+              (Plan: 5–9 tasks)
+                      |
+                      v
+             Parallel Worker Fan-out
+             (one worker per section)
+                      |
+                      v
+               Reducer Subgraph
+                merge_content
+                      |
+                      v
+                 decide_images
+                      |
+                      v
+           generate_and_place_images
+                      |
+                      v
+                Final Markdown
+
+4. DATA SCHEMAS
+- Task: one section's ID, title, goal, bullets, target word count, tags, and research/citation/code flags.
+- Plan: blog title, audience, tone, blog kind, constraints, and section tasks.
+- EvidenceItem: source title, URL, optional publication date, snippet, and source.
+- RouterDecision: whether research is needed, routing mode, and search queries.
+- EvidencePack: collection of EvidenceItem records.
+- ImageSpec: image placeholder, filename, alt text, caption, generation prompt, size, and quality.
+- GlobalImagePlan: Markdown containing placeholders plus image specifications.
+- State: shared workflow data, including topic, evidence, plan, sections, merged Markdown, image specs, and final output.
+
+5. PROCESSING STEPS
+
+Step 1 — Router (router_node)
+- Reads the topic.
+- Calls Groq with structured output RouterDecision.
+- Chooses closed_book, hybrid, or open_book.
+- If research is needed, creates focused queries.
+- route_next() routes to research or directly to planning.
+
+Step 2 — Research (research_node)
+- Sends each query to TavilySearchResults.
+- Normalizes titles, URLs, snippets, publication dates, and source names.
+- Uses Groq with EvidencePack structured output to select relevant sources.
+- Deduplicates evidence by URL.
+- Returns an empty evidence list if search returns no results.
+
+Step 3 — Orchestrator (orchestrator_node)
+- Sends topic, mode, and evidence to Groq.
+- Produces a Plan with 5–9 section tasks.
+- Each task has a goal, 3–6 bullets, and a target of 120–550 words.
+- Tasks can specify whether research, citations, or code are required.
+
+Step 4 — Fan-out (fanout)
+- Creates one LangGraph Send per task.
+- Sends the task, topic, mode, plan, and evidence to each worker.
+- Sections can therefore be generated in parallel.
+
+Step 5 — Worker (worker_node)
+- Reconstructs Task, Plan, and EvidenceItem objects.
+- Builds a prompt from the task's goal, bullets, word target, plan constraints, and evidence.
+- Calls Groq to write one Markdown section.
+- Returns the task ID and section Markdown.
+- The task ID allows the reducer to restore the original outline order.
+
+Step 6 — Reducer subgraph
+The reducer is a separate graph with three sequential nodes.
+
+6A. merge_content
+- Sorts worker sections by task ID.
+- Joins sections into one Markdown body.
+- Adds the blog title as the H1 heading.
+
+6B. decide_images
+- Sends the merged article to Groq.
+- Uses GlobalImagePlan structured output.
+- Requests no more than three useful technical diagrams/images.
+- Inserts placeholders such as [[IMAGE_1]] and returns image prompts/specifications.
+
+6C. generate_and_place_images
+- Creates an images/ directory.
+- Calls Gemini for each image that does not already exist.
+- Writes returned image bytes to disk.
+- Replaces placeholders with Markdown image links and captions.
+- If image generation fails, inserts a diagnostic note instead of stopping the whole article.
+- Saves the final Markdown file.
+
+Step 7 — Main graph
+- Registers router, research, orchestrator, worker, and reducer nodes.
+- Routes conditionally from router.
+- Fans out from orchestrator to parallel workers.
+- Sends worker results to the reducer.
+- Ends after reducer completion.
+
+Step 8 — Runner (run)
+- Sets as_of to today's date if not supplied.
+- Initializes graph state.
+- Invokes the compiled graph.
+- Returns the final state; the final Markdown is stored in output["final"].
+
+6. IMPORTANT ARCHITECTURAL CONCEPTS
+- Structured output: Pydantic schemas constrain LLM responses.
+- Conditional routing: evergreen topics can skip web research.
+- Evidence grounding: prompts restrict citations to supplied source URLs.
+- Parallel execution: independent sections are written by separate workers.
+- Ordered reduction: task IDs restore section order after parallel work.
+- Subgraph: image planning and placement are isolated from the main workflow.
+- Graceful fallback: image API failure can leave a usable Markdown document.
+- Persistence: the reducer writes Markdown and image files to the local working directory.
+
+7. IMPORTANT CODE REVIEW FINDINGS
+
+A. State key spelling mismatch
+The State TypedDict declares "md_with_placeholder" (singular), while the reducer functions use "md_with_placeholders" (plural). Rename the State field to md_with_placeholders for consistency.
+
+B. Safe output filenames
+plan.blog_title is used directly as a filename. On Windows, characters such as < > : " / \\ | ? * are invalid. Sanitize the title before writing the .md file.
+
+C. Safe image paths
+Validate spec["filename"]. Prevent absolute paths and path traversal such as ../ so files cannot be written outside the images directory.
+
+D. Enforce image limits
+The prompt says a maximum of three images, but code should also enforce it, for example by slicing image_specs to the first three and validating placeholders and unique filenames.
+
+E. Existing image reuse
+An existing image filename is reused without checking whether it matches the new prompt. Consider a unique folder per blog run or a versioned filename.
+
+F. External API errors
+Groq, Tavily, and Gemini can fail because of missing keys, quotas, rate limits, network failures, or model availability. Add retries and clear diagnostics for production use.
+
+G. Unused fields
+as_of and recency_days are initialized but not used in the current research query logic. Implement date-aware searching or remove these unused fields.
+
+H. Citation validation
+The prompt asks workers to cite only supplied URLs, but generated Markdown should be checked to ensure citations really belong to the evidence set.
+
+I. Model availability
+The configured Groq model and Gemini image model must be accessible to the API accounts at run time; the source file alone cannot guarantee availability.
+
+8. EXECUTION CHECKLIST
+1. Use the intended Python environment/kernel.
+2. Install dependencies in that same environment:
+       %pip install -U langgraph langchain-core langchain-groq langchain-community pydantic tavily-python google-genai python-dotenv
+3. Set GROQ_API_KEY, TAVILY_API_KEY, and GOOGLE_API_KEY as environment variables or in a local .env file.
+4. Load .env before making API calls:
+       from dotenv import load_dotenv
+       load_dotenv()
+5. Fix the State spelling mismatch.
+6. Verify the Groq model is available to your account.
+7. Test an evergreen topic first (closed_book route).
+8. Test a current topic to exercise Tavily research.
+9. Inspect the generated Plan and all worker sections.
+10. Test Gemini image generation separately.
+11. Inspect the Markdown file and images/ directory.
+12. Verify citations, image links, code snippets, and technical correctness before publishing.
+
+9. SERVER EXECUTION AND RESULT
+Source syntax check:
+    PASS: Python syntax parse completed without errors (after removing the notebook-only %pip line).
+
+This is a syntax-only check, not a full end-to-end execution. A genuine run requires compatible installed packages, network access, and valid API credentials for Groq, Tavily (if research is selected), and Google Gemini (if images are requested). Those credentials were not supplied with the uploaded source, so no real generated blog result can be claimed.
+
+Expected successful output:
+- A returned LangGraph state dictionary.
+- Final Markdown content in output["final"].
+- A .md file in the current working directory.
+- An images/ directory containing generated diagrams if image planning requests them and Gemini succeeds.
+
+10. CONCLUSION
+The architecture is:
+Router → optional Research → Orchestrator → Parallel Workers → Reducer Subgraph → Final Markdown.
+
+Its key strengths are conditional research, structured planning, parallel section generation, deterministic ordering, and optional AI-generated diagrams. Before a production run, fix the state key mismatch, secure output paths, validate image specifications, and configure API credentials.
