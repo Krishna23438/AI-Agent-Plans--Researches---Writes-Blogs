@@ -113,7 +113,10 @@ class State(TypedDict):
 # -----------------------------
 # 2) LLM
 # -----------------------------
-llm = ChatOpenAI(model="gpt-4.1-mini")
+llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    temperature=0
+)
 
 # -----------------------------
 # 3) Router
